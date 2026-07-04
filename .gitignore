@@ -1,0 +1,11 @@
+# Real credentials — never commit
+config.json
+
+# Built binaries
+*.exe
+*.exe~
+warframe-mcp
+
+# Editor/OS cruft
+.DS_Store
+Thumbs.db

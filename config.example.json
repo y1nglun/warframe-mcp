@@ -1,0 +1,10 @@
+{
+  "alecaframe": {
+    "userHash": "your-alecaframe-user-hash",
+    "publicToken": "your-alecaframe-public-token-with-relic-access"
+  },
+  "cache": {
+    "worldStateTTL": 300,
+    "marketDataTTL": 600
+  }
+}
