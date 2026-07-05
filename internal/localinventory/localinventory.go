@@ -18,9 +18,12 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 )
 
 var (
@@ -103,6 +106,62 @@ type Inventory struct {
 	// by ID from equipment configs), RawUpgrades are unranked stacks.
 	Upgrades    []ModInstance `json:"Upgrades"`
 	RawUpgrades []RawMod      `json:"RawUpgrades"`
+
+	// Focus school progress: FocusXP keys are school codes (AP_ATTACK,
+	// AP_WARD, AP_POWER, AP_TACTIC, AP_DEFENSE) mapped to accumulated XP.
+	// FocusAbility is the currently active school's ItemType.
+	FocusXP       map[string]int64 `json:"FocusXP"`
+	FocusAbility  string           `json:"FocusAbility"`
+	FocusUpgrades []FocusUpgrade   `json:"FocusUpgrades"`
+	OperatorAmps  []Item           `json:"OperatorAmps"`
+
+	// Crafting: Recipes are owned blueprints ready to build (ItemCount = how
+	// many), PendingRecipes are items currently building in the foundry,
+	// MiscItems are owned resources with counts.
+	Recipes        []RawMod        `json:"Recipes"`
+	PendingRecipes []PendingRecipe `json:"PendingRecipes"`
+	MiscItems      []RawMod        `json:"MiscItems"`
+
+	Affiliations []Affiliation `json:"Affiliations"`
+}
+
+// Affiliation is standing with one syndicate/faction. Title is the rank tier
+// (higher = better standing; some syndicates use negative tiers for
+// disfavored status). Tag is DE's internal syndicate identifier.
+type Affiliation struct {
+	Tag       string `json:"Tag"`
+	Standing  int    `json:"Standing"`
+	Title     int    `json:"Title"`
+	Initiated bool   `json:"Initiated,omitempty"`
+}
+
+// FocusUpgrade is one unlocked node in a Focus tree.
+type FocusUpgrade struct {
+	ItemType    string `json:"ItemType"`
+	Level       int    `json:"Level,omitempty"`
+	IsUniversal bool   `json:"IsUniversal,omitempty"`
+}
+
+// MongoDate is DE's {"$date":{"$numberLong":"<unix millis>"}} timestamp shape.
+type MongoDate struct {
+	Date struct {
+		NumberLong string `json:"$numberLong"`
+	} `json:"$date"`
+}
+
+// Time parses the timestamp, or the zero time if unparsable.
+func (d MongoDate) Time() time.Time {
+	millis, err := strconv.ParseInt(d.Date.NumberLong, 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(millis).UTC()
+}
+
+// PendingRecipe is an item currently building in the foundry.
+type PendingRecipe struct {
+	ItemType       string    `json:"ItemType"`
+	CompletionDate MongoDate `json:"CompletionDate"`
 }
 
 // ModInstanceByID indexes ranked mod instances by their hex ID for resolving
@@ -132,10 +191,6 @@ func (inv *Inventory) EquipmentBins() map[string][]Item {
 	}
 }
 
-type outerEnvelope struct {
-	InventoryJson string `json:"InventoryJson"`
-}
-
 // DefaultPath returns AlecaFrame's cache location on Windows.
 func DefaultPath() (string, error) {
 	localAppData := os.Getenv("LOCALAPPDATA")
@@ -145,33 +200,67 @@ func DefaultPath() (string, error) {
 	return filepath.Join(localAppData, "AlecaFrame", "lastData.dat"), nil
 }
 
-// Load reads and decrypts AlecaFrame's local inventory cache.
+// Load reads and decrypts AlecaFrame's local inventory cache. AlecaFrame has
+// used at least two cache shapes: an older one wrapping the inventory as a
+// JSON string under an "InventoryJson" key, and a newer one storing the
+// inventory object directly (observed to change between sessions of this
+// project — this is an unofficial, unversioned format). Load handles both.
+//
+// AlecaFrame also rewrites this file periodically while it runs, so a read
+// can occasionally race a write and see a torn ciphertext or truncated JSON.
+// Load retries once after a short delay before giving up.
 func Load() (*Inventory, error) {
 	path, err := DefaultPath()
 	if err != nil {
 		return nil, err
 	}
-	ciphertext, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
+
+	const maxAttempts = 2
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		inv, err := loadOnce(path)
+		if err == nil {
+			return inv, nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("localinventory: no AlecaFrame cache found at %s (is AlecaFrame installed and has it run at least once?)", path)
 		}
-		return nil, fmt.Errorf("localinventory: reading %s: %w", path, err)
+		lastErr = err
+		if attempt < maxAttempts {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	return nil, fmt.Errorf("localinventory: failed after %d attempts, possibly read while AlecaFrame was rewriting the cache — try again: %w", maxAttempts, lastErr)
+}
+
+func loadOnce(path string) (*Inventory, error) {
+	ciphertext, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
 
 	plaintext, err := decrypt(ciphertext)
 	if err != nil {
-		return nil, fmt.Errorf("localinventory: decrypting cache: %w", err)
+		return nil, fmt.Errorf("decrypting cache: %w", err)
 	}
 
-	var outer outerEnvelope
-	if err := json.Unmarshal(plaintext, &outer); err != nil {
-		return nil, fmt.Errorf("localinventory: decoding cache envelope: %w", err)
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(plaintext, &envelope); err != nil {
+		return nil, fmt.Errorf("decoding cache: %w", err)
+	}
+
+	inventoryJSON := plaintext
+	if raw, ok := envelope["InventoryJson"]; ok {
+		var nested string
+		if err := json.Unmarshal(raw, &nested); err != nil {
+			return nil, fmt.Errorf("decoding InventoryJson envelope: %w", err)
+		}
+		inventoryJSON = []byte(nested)
 	}
 
 	var inv Inventory
-	if err := json.Unmarshal([]byte(outer.InventoryJson), &inv); err != nil {
-		return nil, fmt.Errorf("localinventory: decoding inventory JSON: %w", err)
+	if err := json.Unmarshal(inventoryJSON, &inv); err != nil {
+		return nil, fmt.Errorf("decoding inventory JSON: %w", err)
 	}
 	return &inv, nil
 }

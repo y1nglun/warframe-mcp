@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,14 +29,27 @@ var categories = []string{
 	"Archwing.json",
 	"Arch-Gun.json",
 	"Arch-Melee.json",
+	"Arcanes.json",
+	"Misc.json", // includes Operator Amp parts (no dedicated Amp category file exists)
 }
 
 type itemRecord struct {
+	UniqueName       string      `json:"uniqueName"`
+	Name             string      `json:"name"`
+	Masterable       bool        `json:"masterable"`
+	MasteryReq       int         `json:"masteryReq"`
+	Category         string      `json:"category"`
+	OmegaAttenuation float64     `json:"omegaAttenuation"` // weapon riven disposition, ~0.5-1.55
+	Components       []Component `json:"components"`
+}
+
+// Component is one crafting requirement for an item (may itself be a
+// Blueprint component, in which case UniqueName points at a recipe path
+// rather than a raw resource).
+type Component struct {
 	UniqueName string `json:"uniqueName"`
 	Name       string `json:"name"`
-	Masterable bool   `json:"masterable"`
-	MasteryReq int    `json:"masteryReq"`
-	Category   string `json:"category"`
+	ItemCount  int    `json:"itemCount"`
 }
 
 // MasterableItem is a piece of gear that grants mastery rank when leveled.
@@ -50,11 +64,13 @@ type Client struct {
 	httpClient *http.Client
 	ttl        time.Duration
 
-	mu         sync.Mutex
-	loading    sync.Mutex // serializes fetches so concurrent callers don't all download
-	names      map[string]string
-	masterable []MasterableItem
-	fetchedAt  time.Time
+	mu           sync.Mutex
+	loading      sync.Mutex // serializes fetches so concurrent callers don't all download
+	names        map[string]string
+	masterable   []MasterableItem
+	dispositions map[string]float64
+	components   map[string][]Component
+	fetchedAt    time.Time
 }
 
 // NewClient creates an item-name lookup client. ttlSeconds controls how
@@ -82,6 +98,56 @@ func (c *Client) Lookup(ctx context.Context, uniqueName string) string {
 	return uniqueName
 }
 
+// Disposition returns a weapon's riven disposition (omegaAttenuation,
+// typically ~0.5-1.55), or ok=false if the weapon isn't in the loaded
+// dataset (e.g. a modular weapon with no single canonical entry).
+func (c *Client) Disposition(ctx context.Context, weaponUniqueName string) (float64, bool) {
+	if err := c.ensureLoaded(ctx); err != nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d, ok := c.dispositions[weaponUniqueName]
+	return d, ok
+}
+
+// Components returns the crafting requirements for an item, or ok=false if
+// it's not in the loaded dataset or has no components (e.g. resources).
+func (c *Client) Components(ctx context.Context, uniqueName string) ([]Component, bool) {
+	if err := c.ensureLoaded(ctx); err != nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	comps, ok := c.components[uniqueName]
+	return comps, ok
+}
+
+// FindByName resolves a display-name query (exact match preferred, falling
+// back to the shortest containing name for determinism) to its uniqueName.
+// Returns ok=false if nothing matches.
+func (c *Client) FindByName(ctx context.Context, query string) (string, bool) {
+	if err := c.ensureLoaded(ctx); err != nil {
+		return "", false
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	bestUniqueName, bestName := "", ""
+	found := false
+	for uniqueName, name := range c.names {
+		lower := strings.ToLower(name)
+		if lower == q {
+			return uniqueName, true
+		}
+		if strings.Contains(lower, q) && (!found || len(name) < len(bestName)) {
+			bestUniqueName, bestName, found = uniqueName, name, true
+		}
+	}
+	return bestUniqueName, found
+}
+
 func (c *Client) ensureLoaded(ctx context.Context) error {
 	c.mu.Lock()
 	fresh := c.names != nil && (c.ttl <= 0 || time.Since(c.fetchedAt) <= c.ttl)
@@ -103,6 +169,8 @@ func (c *Client) ensureLoaded(ctx context.Context) error {
 	}
 
 	names := make(map[string]string, 20000)
+	dispositions := make(map[string]float64, 500)
+	components := make(map[string][]Component, 500)
 	var masterable []MasterableItem
 	for _, category := range categories {
 		records, err := c.fetchCategory(ctx, category)
@@ -122,12 +190,20 @@ func (c *Client) ensureLoaded(ctx context.Context) error {
 					MasteryReq: r.MasteryReq,
 				})
 			}
+			if r.OmegaAttenuation != 0 {
+				dispositions[r.UniqueName] = r.OmegaAttenuation
+			}
+			if len(r.Components) > 0 {
+				components[r.UniqueName] = r.Components
+			}
 		}
 	}
 
 	c.mu.Lock()
 	c.names = names
 	c.masterable = masterable
+	c.dispositions = dispositions
+	c.components = components
 	c.fetchedAt = time.Now()
 	c.mu.Unlock()
 	return nil

@@ -14,6 +14,7 @@ import (
 	"warframe-mcp/internal/alecaframe"
 	"warframe-mcp/internal/buildanalysis"
 	"warframe-mcp/internal/config"
+	"warframe-mcp/internal/craft"
 	"warframe-mcp/internal/dropdata"
 	"warframe-mcp/internal/itemnames"
 	"warframe-mcp/internal/localinventory"
@@ -21,6 +22,7 @@ import (
 	"warframe-mcp/internal/mastery"
 	"warframe-mcp/internal/moddata"
 	"warframe-mcp/internal/recommender"
+	"warframe-mcp/internal/riven"
 	"warframe-mcp/internal/valuation"
 	"warframe-mcp/internal/worldstate"
 )
@@ -42,6 +44,78 @@ func resolveItems(ctx context.Context, names *itemnames.Client, items []localinv
 		})
 	}
 	return out
+}
+
+// syndicateNames maps DE's internal syndicate Tag to its display name.
+// "RadioLegion*" tags are archived Nightwave season standings — the exact
+// season-to-number mapping isn't confidently known, so those are labeled
+// generically rather than guessed.
+var syndicateNames = map[string]string{
+	"CetusSyndicate":         "Ostron",
+	"LibrarySyndicate":       "Cavia",
+	"CephalonSudaSyndicate":  "Cephalon Suda",
+	"ArbitersSyndicate":      "Arbiters of Hexis",
+	"NewLokaSyndicate":       "New Loka",
+	"PerrinSyndicate":        "The Perrin Sequence",
+	"RedVeilSyndicate":       "Red Veil",
+	"QuillsSyndicate":        "The Quills",
+	"ConclaveSyndicate":      "Conclave",
+	"VentKidsSyndicate":      "Ventkids",
+	"EntratiSyndicate":       "Entrati",
+	"EntratiLabSyndicate":    "Entrati Lab (The Man in the Wall's Cavia research)",
+	"SolarisSyndicate":       "Solaris United",
+	"VoxSyndicate":           "Vox Solaris",
+	"ZarimanSyndicate":       "The Holdfasts",
+	"NecraloidSyndicate":     "Necraloid",
+	"KahlSyndicate":          "Kahl's Garrison",
+	"HexSyndicate":           "The Hex",
+	"SteelMeridianSyndicate": "Steel Meridian",
+}
+
+func syndicateName(tag string) string {
+	if name, ok := syndicateNames[tag]; ok {
+		return name
+	}
+	if strings.HasPrefix(tag, "RadioLegion") {
+		return "Nightwave (archived season): " + tag
+	}
+	return tag
+}
+
+// focusSchoolNames maps Focus's internal school codes to their display
+// names. Fixed, stable set — unchanged since the Focus 2.0 rework.
+var focusSchoolNames = map[string]string{
+	"AP_ATTACK":  "Madurai",
+	"AP_WARD":    "Vazarin",
+	"AP_TACTIC":  "Naramon",
+	"AP_POWER":   "Zenurik",
+	"AP_DEFENSE": "Unairu",
+}
+
+func focusSchoolName(code string) string {
+	if name, ok := focusSchoolNames[code]; ok {
+		return name
+	}
+	return code
+}
+
+// activeSchoolFromAbility derives the AP_ school code from a FocusAbility
+// path like "/Lotus/Upgrades/Focus/Attack/AttackFocusAbility".
+func activeSchoolFromAbility(abilityPath string) string {
+	switch {
+	case strings.Contains(abilityPath, "/Focus/Attack/"):
+		return "AP_ATTACK"
+	case strings.Contains(abilityPath, "/Focus/Ward/"):
+		return "AP_WARD"
+	case strings.Contains(abilityPath, "/Focus/Tactic/"):
+		return "AP_TACTIC"
+	case strings.Contains(abilityPath, "/Focus/Power/"):
+		return "AP_POWER"
+	case strings.Contains(abilityPath, "/Focus/Defense/"):
+		return "AP_DEFENSE"
+	default:
+		return ""
+	}
 }
 
 func resolveXPInfo(ctx context.Context, names *itemnames.Client, entries []localinventory.XPEntry) []namedItem {
@@ -98,6 +172,9 @@ func main() {
 	modClient := moddata.NewClient(24 * 60 * 60)    // mod stats only change with game updates
 	analyzer := buildanalysis.New(nameClient, modClient)
 	fodderFinder := mastery.New(nameClient)
+	rivenClient := riven.NewClient(24 * 60 * 60)         // riven tag table only changes with game reworks
+	rivenWeapons := riven.NewWeaponsClient(24 * 60 * 60) // weapon-to-slug mapping only changes with new weapon releases
+	craftChecker := craft.New(nameClient)
 
 	s := server.NewMCPServer(
 		"warframe-mcp",
@@ -187,6 +264,19 @@ func main() {
 	)
 
 	s.AddTool(
+		mcp.NewTool("get_simaris_target",
+			mcp.WithDescription("Get the current Sanctuary synthesis target (Simaris bounty) — a global daily rotation, same for all players"),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			s, err := worldClient.GetSimaris(ctx)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to fetch simaris target", err), nil
+			}
+			return jsonResult(s)
+		},
+	)
+
+	s.AddTool(
 		mcp.NewTool("get_owned_inventory",
 			mcp.WithDescription("Get the actual owned Warframes, weapons, companions, and mastery progress (with display names) by reading AlecaFrame's local cache file. Requires AlecaFrame installed and run at least once on this machine."),
 		),
@@ -210,6 +300,60 @@ func main() {
 				"spaceMelee":      resolveItems(ctx, nameClient, inv.SpaceMelee),
 				"xpInfo":          resolveXPInfo(ctx, nameClient, inv.XPInfo),
 			})
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("get_focus_progress",
+			mcp.WithDescription("Get Focus school XP/progress, the active school, unlocked Focus tree nodes, and owned Operator Amps. Reads AlecaFrame's local cache."),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			inv, err := localinventory.Load()
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
+			}
+			schoolXP := map[string]int64{}
+			for code, xp := range inv.FocusXP {
+				schoolXP[focusSchoolName(code)] = xp
+			}
+			var upgrades []namedItem
+			for _, u := range inv.FocusUpgrades {
+				upgrades = append(upgrades, namedItem{
+					ItemType:    u.ItemType,
+					DisplayName: nameClient.Lookup(ctx, u.ItemType),
+					XP:          int64(u.Level),
+				})
+			}
+			return jsonResult(map[string]any{
+				"schoolXP":         schoolXP,
+				"activeSchool":     focusSchoolName(activeSchoolFromAbility(inv.FocusAbility)),
+				"activeAbility":    nameClient.Lookup(ctx, inv.FocusAbility),
+				"unlockedUpgrades": upgrades,
+				"operatorAmps":     resolveItems(ctx, nameClient, inv.OperatorAmps),
+			})
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("get_syndicate_standings",
+			mcp.WithDescription("Get standing and rank with every syndicate/faction the player has engaged with. Reads AlecaFrame's local cache."),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			inv, err := localinventory.Load()
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
+			}
+			var standings []map[string]any
+			for _, a := range inv.Affiliations {
+				standings = append(standings, map[string]any{
+					"syndicate": syndicateName(a.Tag),
+					"tag":       a.Tag,
+					"standing":  a.Standing,
+					"title":     a.Title,
+					"initiated": a.Initiated,
+				})
+			}
+			return jsonResult(standings)
 		},
 	)
 
@@ -364,6 +508,105 @@ func main() {
 			report, err := fodderFinder.Find(ctx, inv)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to compute mastery fodder", err), nil
+			}
+			return jsonResult(report)
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("get_riven_mods",
+			mcp.WithDescription("List owned Riven mods with decoded real stat percentages (not the raw obfuscated values DE stores). Uses the community-verified decode formula and weapon disposition data. If a riven's weapon isn't in the disposition dataset (e.g. modular weapons), stats are reported unavailable rather than guessed."),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			inv, err := localinventory.Load()
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
+			}
+			var rivens []map[string]any
+			for _, u := range inv.Upgrades {
+				rivenType := riven.RivenTypeFromItemType(u.ItemType)
+				if rivenType == "" {
+					continue
+				}
+				fp, err := riven.ParseFingerprint(u.UpgradeFingerprint)
+				if err != nil {
+					continue
+				}
+				entry := map[string]any{
+					"weapon":          nameClient.Lookup(ctx, fp.Compat),
+					"rivenType":       rivenType,
+					"rank":            fp.Lvl,
+					"masteryRequired": fp.LvlReq,
+					"rawPolarity":     fp.Pol,
+				}
+				disposition, ok := nameClient.Disposition(ctx, fp.Compat)
+				if !ok {
+					entry["statsUnavailable"] = true
+					entry["note"] = "weapon disposition not found (possibly a modular weapon) — stats cannot be reliably decoded"
+					rivens = append(rivens, entry)
+					continue
+				}
+				entry["disposition"] = disposition
+				stats, ok := rivenClient.Decode(ctx, rivenType, fp, disposition)
+				if !ok {
+					entry["statsUnavailable"] = true
+					entry["note"] = "one or more stat tags not found in the riven tag table"
+				} else {
+					entry["stats"] = stats
+				}
+				rivens = append(rivens, entry)
+			}
+			return jsonResult(rivens)
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("get_riven_auctions",
+			mcp.WithDescription("Get live Warframe Market riven auction listings for a weapon, sorted by lowest asking price. Use alongside get_riven_mods to compare an owned riven's decoded stats against current market listings for the same weapon."),
+			mcp.WithString("weapon", mcp.Required(), mcp.Description("Weapon name, e.g. 'Kraken' or 'Rubico Prime'")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			weapon, err := req.RequireString("weapon")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			gameRef, ok := nameClient.FindByName(ctx, weapon)
+			if !ok {
+				return mcp.NewToolResultError(fmt.Sprintf("no weapon found matching %q", weapon)), nil
+			}
+			slug, ok := rivenWeapons.Slug(ctx, gameRef)
+			if !ok {
+				return mcp.NewToolResultError(fmt.Sprintf("%q isn't in the riven-compatible weapons list (it may not take rivens, or may be a modular weapon)", nameClient.Lookup(ctx, gameRef))), nil
+			}
+			auctions, total, err := rivenClient.SearchAuctions(ctx, slug, 10)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to fetch riven auctions", err), nil
+			}
+			return jsonResult(map[string]any{
+				"weapon":           nameClient.Lookup(ctx, gameRef),
+				"totalListings":    total,
+				"cheapestListings": auctions,
+			})
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("can_craft",
+			mcp.WithDescription("Check whether an item can be built right now: compares its Blueprint + resource requirements against owned resources and blueprints in AlecaFrame's local cache. Does not resolve multi-stage crafting trees — sub-component blueprints you don't own are flagged as needing their own crafting, not resolved recursively."),
+			mcp.WithString("item", mcp.Required(), mcp.Description("Item name to check, e.g. 'Rhino' or 'Braton Prime'")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			item, err := req.RequireString("item")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			inv, err := localinventory.Load()
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
+			}
+			report, err := craftChecker.Check(ctx, inv, item)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to check craftability", err), nil
 			}
 			return jsonResult(report)
 		},

@@ -34,6 +34,13 @@ type VoidTrader struct {
 	Schedule   []VoidTraderSchedule `json:"schedule"`
 }
 
+// Simaris is the current Sanctuary synthesis target — a global rotation,
+// not player-specific.
+type Simaris struct {
+	Target         string `json:"target"`
+	IsTargetActive bool   `json:"isTargetActive"`
+}
+
 const baseURL = "https://api.warframestat.us"
 
 // worldstateFields are the top-level keys pulled out of the full per-platform
@@ -118,6 +125,19 @@ func (c *Client) GetVoidTrader(ctx context.Context) (*VoidTrader, error) {
 		return nil, fmt.Errorf("worldstate: decoding void trader: %w", err)
 	}
 	return &vt, nil
+}
+
+// GetSimaris returns the current Sanctuary synthesis target.
+func (c *Client) GetSimaris(ctx context.Context) (*Simaris, error) {
+	body, err := c.fetch(ctx, "simaris")
+	if err != nil {
+		return nil, err
+	}
+	var s Simaris
+	if err := json.Unmarshal(body, &s); err != nil {
+		return nil, fmt.Errorf("worldstate: decoding simaris target: %w", err)
+	}
+	return &s, nil
 }
 
 // Active reports whether Baro is currently at his relay, based on the
