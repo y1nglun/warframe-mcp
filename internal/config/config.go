@@ -22,25 +22,49 @@ type Config struct {
 	Cache      CacheConfig      `json:"cache"`
 }
 
+// HasAlecaFrame reports whether AlecaFrame public API credentials are configured.
+func (c *Config) HasAlecaFrame() bool {
+	if c == nil {
+		return false
+	}
+	return c.AlecaFrame.UserHash != "" && c.AlecaFrame.PublicToken != ""
+}
+
+// DefaultConfig returns sensible defaults when no config.json is present.
+func DefaultConfig() *Config {
+	return &Config{
+		Cache: CacheConfig{
+			WorldStateTTL: 300,
+			MarketDataTTL: 600,
+		},
+	}
+}
+
 // Load searches, in order: the directory containing the running binary,
 // ~/.config/warframe-mcp/config.json, then /etc/warframe-mcp/config.json.
+// If no config.json exists, DefaultConfig is returned so the server works
+// out of the box without requiring AlecaFrame credentials.
 func Load() (*Config, error) {
 	paths := candidatePaths()
 
-	var tried []string
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
 		if err != nil {
-			tried = append(tried, p)
 			continue
 		}
-		var cfg Config
-		if err := json.Unmarshal(data, &cfg); err != nil {
+		cfg := DefaultConfig()
+		if err := json.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parsing config at %s: %w", p, err)
 		}
-		return &cfg, nil
+		if cfg.Cache.WorldStateTTL <= 0 {
+			cfg.Cache.WorldStateTTL = 300
+		}
+		if cfg.Cache.MarketDataTTL <= 0 {
+			cfg.Cache.MarketDataTTL = 600
+		}
+		return cfg, nil
 	}
-	return nil, fmt.Errorf("no config.json found, tried: %v", tried)
+	return DefaultConfig(), nil
 }
 
 func candidatePaths() []string {

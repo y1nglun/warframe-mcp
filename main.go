@@ -7,6 +7,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -47,9 +48,6 @@ func resolveItems(ctx context.Context, names *itemnames.Client, items []localinv
 }
 
 // syndicateNames maps DE's internal syndicate Tag to its display name.
-// "RadioLegion*" tags are archived Nightwave season standings — the exact
-// season-to-number mapping isn't confidently known, so those are labeled
-// generically rather than guessed.
 var syndicateNames = map[string]string{
 	"CetusSyndicate":         "Ostron",
 	"LibrarySyndicate":       "Cavia",
@@ -82,8 +80,7 @@ func syndicateName(tag string) string {
 	return tag
 }
 
-// focusSchoolNames maps Focus's internal school codes to their display
-// names. Fixed, stable set — unchanged since the Focus 2.0 rework.
+// focusSchoolNames maps Focus's internal school codes to their display names.
 var focusSchoolNames = map[string]string{
 	"AP_ATTACK":  "Madurai",
 	"AP_WARD":    "Vazarin",
@@ -99,8 +96,6 @@ func focusSchoolName(code string) string {
 	return code
 }
 
-// activeSchoolFromAbility derives the AP_ school code from a FocusAbility
-// path like "/Lotus/Upgrades/Focus/Attack/AttackFocusAbility".
 func activeSchoolFromAbility(abilityPath string) string {
 	switch {
 	case strings.Contains(abilityPath, "/Focus/Attack/"):
@@ -130,12 +125,39 @@ func resolveXPInfo(ctx context.Context, names *itemnames.Client, entries []local
 	return out
 }
 
-// topOrders returns up to limit visible sell orders (lowest platinum first)
-// and up to limit visible buy orders (highest platinum first), keeping tool
-// responses bounded regardless of how many hundreds of orders an item has.
-func topOrders(orders []market.Order, limit int) (sells, buys []market.Order) {
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveQueryEN translates Chinese queries into English names using
+// Warframe Market's bilingual item catalog and riven weapons catalog.
+func resolveQueryEN(ctx context.Context, mkt *market.Client, rivenWeapons *riven.WeaponsClient, query string, stripSet bool) (enQuery, zhMatched, gameRef string) {
+	if !containsCJK(query) {
+		return query, "", ""
+	}
+	if en, zh, ref, ok := mkt.ResolveName(ctx, query, stripSet); ok && en != "" {
+		return en, zh, ref
+	}
+	if w, ok := rivenWeapons.FindByName(ctx, query); ok {
+		return w.Name("en"), w.Name("zh-hans"), w.GameRef
+	}
+	return query, "", ""
+}
+
+// topIngameOrders returns up to limit visible orders, prioritizing in-game
+// online players ("ingame") first, falling back to all visible orders if none
+// are currently in-game.
+func topOrders(orders []market.Order, limit int, ingameOnly bool) (sells, buys []market.Order) {
 	for _, o := range orders {
 		if !o.Visible {
+			continue
+		}
+		if ingameOnly && !strings.EqualFold(o.User.Status, "ingame") {
 			continue
 		}
 		switch strings.ToLower(o.Type) {
@@ -157,28 +179,33 @@ func topOrders(orders []market.Order, limit int) (sells, buys []market.Order) {
 }
 
 func main() {
+	initSystemProxy()
+
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("warframe-mcp: %v", err)
 	}
 
-	alecaClient := alecaframe.NewClient(cfg.AlecaFrame.UserHash, cfg.AlecaFrame.PublicToken)
+	var alecaClient *alecaframe.Client
+	if cfg.HasAlecaFrame() {
+		alecaClient = alecaframe.NewClient(cfg.AlecaFrame.UserHash, cfg.AlecaFrame.PublicToken)
+	}
 	worldClient := worldstate.NewClient("pc", cfg.Cache.WorldStateTTL)
 	marketClient := market.NewClient(cfg.Cache.MarketDataTTL)
-	dropClient := dropdata.NewClient(24 * 60 * 60) // drop tables only change with game updates
+	dropClient := dropdata.NewClient(24 * 60 * 60)
 	valuationCalc := valuation.New(dropClient, marketClient)
 	rec := recommender.New(alecaClient, worldClient, marketClient, valuationCalc)
-	nameClient := itemnames.NewClient(24 * 60 * 60) // item names only change with game updates
-	modClient := moddata.NewClient(24 * 60 * 60)    // mod stats only change with game updates
+	nameClient := itemnames.NewClient(24 * 60 * 60)
+	modClient := moddata.NewClient(24 * 60 * 60)
 	analyzer := buildanalysis.New(nameClient, modClient)
 	fodderFinder := mastery.New(nameClient)
-	rivenClient := riven.NewClient(24 * 60 * 60)         // riven tag table only changes with game reworks
-	rivenWeapons := riven.NewWeaponsClient(24 * 60 * 60) // weapon-to-slug mapping only changes with new weapon releases
+	rivenClient := riven.NewClient(24 * 60 * 60)
+	rivenWeapons := riven.NewWeaponsClient(24 * 60 * 60)
 	craftChecker := craft.New(nameClient)
 
 	s := server.NewMCPServer(
 		"warframe-mcp",
-		"1.0.0",
+		"1.1.0",
 		server.WithToolCapabilities(false),
 	)
 
@@ -193,6 +220,65 @@ func main() {
 				return mcp.NewToolResultErrorFromErr("failed to fetch worldstate", err), nil
 			}
 			return jsonResult(ws)
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("lookup_item",
+			mcp.WithDescription("Warframe Encyclopedia lookup: get item details, mastery requirement, vaulted status, riven disposition, crafting components & credits/time, description, wiki link, and drop hints. Supports Chinese or English item names."),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Item name in Chinese or English, e.g. '绝路 Prime', 'Rubico Prime', 'Volt Prime', '赋能·充沛'")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			query, err := req.RequireString("query")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			enQuery, zhName, gameRef := resolveQueryEN(ctx, marketClient, rivenWeapons, query, true)
+			var info *itemnames.ItemInfo
+			var ok bool
+			if gameRef != "" {
+				info, ok = nameClient.LookupInfo(ctx, gameRef)
+			}
+			if !ok {
+				info, ok = nameClient.LookupInfo(ctx, enQuery)
+			}
+			if !ok {
+				return mcp.NewToolResultText(fmt.Sprintf("No encyclopedia entry found matching %q (resolved: %q)", query, enQuery)), nil
+			}
+			return jsonResult(map[string]any{
+				"query":        query,
+				"resolvedName": enQuery,
+				"nameZh":       zhName,
+				"item":         info,
+			})
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("search_drops",
+			mcp.WithDescription("Search ALL official Warframe drop tables (missions A/B/C rotations, Void Relics with Intact/Radiant chances, Cetus/Fortuna/Deimos/Zariman/Entrati Lab/1999 Hex bounties, enemy/boss drops, Sorties, Arbitrations/activities) for where to farm an item, part, mod, arcane, or relic. Supports Chinese or English queries."),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Item/part/mod/arcane/relic name in Chinese or English, e.g. '绝路 Prime 蓝图', 'Adaptation', '盲怒', 'Axi', 'Gauss'")),
+			mcp.WithNumber("limit", mcp.Description("Max number of drop locations to return (default 30, max 60)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			query, err := req.RequireString("query")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			limit := req.GetInt("limit", 30)
+			enQuery, zhName, _ := resolveQueryEN(ctx, marketClient, rivenWeapons, query, true)
+			drops, total, err := dropClient.SearchDrops(ctx, enQuery, limit)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to search drop tables", err), nil
+			}
+			return jsonResult(map[string]any{
+				"query":          query,
+				"resolvedQuery":  enQuery,
+				"nameZh":         zhName,
+				"totalMatches":   total,
+				"returned":       len(drops),
+				"dropLocations":  drops,
+			})
 		},
 	)
 
@@ -268,11 +354,11 @@ func main() {
 			mcp.WithDescription("Get the current Sanctuary synthesis target (Simaris bounty) — a global daily rotation, same for all players"),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			s, err := worldClient.GetSimaris(ctx)
+			st, err := worldClient.GetSimaris(ctx)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to fetch simaris target", err), nil
 			}
-			return jsonResult(s)
+			return jsonResult(st)
 		},
 	)
 
@@ -283,7 +369,7 @@ func main() {
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			inv, err := localinventory.Load()
 			if err != nil {
-				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
+				return mcp.NewToolResultErrorFromErr("failed to load local inventory (is AlecaFrame installed and run at least once?)", err), nil
 			}
 			return jsonResult(map[string]any{
 				"playerLevel":     inv.PlayerLevel,
@@ -359,19 +445,20 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("get_frame_build",
-			mcp.WithDescription("Read the equipped mod loadout (all configs A/B/C) for a specific owned Warframe or weapon, with resolved mod names, polarities, and ranks. Reads AlecaFrame's local cache."),
-			mcp.WithString("item", mcp.Required(), mcp.Description("Warframe or weapon name, e.g. 'Volt' or 'Rubico Prime'")),
+			mcp.WithDescription("Read the equipped mod loadout (all configs A/B/C) for a specific owned Warframe or weapon, with resolved mod names, polarities, and ranks. Supports Chinese or English names. Reads AlecaFrame's local cache."),
+			mcp.WithString("item", mcp.Required(), mcp.Description("Warframe or weapon name in Chinese or English, e.g. '伏特', 'Volt', '绝路 Prime', 'Rubico Prime'")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			item, err := req.RequireString("item")
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
+			enItem, _, _ := resolveQueryEN(ctx, marketClient, rivenWeapons, item, true)
 			inv, err := localinventory.Load()
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
 			}
-			build, err := analyzer.GetBuild(ctx, inv, item)
+			build, err := analyzer.GetBuild(ctx, inv, enItem)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to read build", err), nil
 			}
@@ -381,19 +468,20 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("analyze_build",
-			mcp.WithDescription("Analyze a specific owned Warframe's build: shows its equipped mods and checks a curated list of staple mods, reporting which are equipped, owned-but-not-equipped, or not owned. Warframes only. Reads AlecaFrame's local cache."),
-			mcp.WithString("frame", mcp.Required(), mcp.Description("Warframe name, e.g. 'Volt' or 'Excalibur Umbra'")),
+			mcp.WithDescription("Analyze a specific owned Warframe's build: shows its equipped mods and checks a curated list of staple mods, reporting which are equipped, owned-but-not-equipped, or not owned. Warframes only. Supports Chinese or English names. Reads AlecaFrame's local cache."),
+			mcp.WithString("frame", mcp.Required(), mcp.Description("Warframe name in Chinese or English, e.g. 'Volt' or 'Excalibur Umbra'")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			frame, err := req.RequireString("frame")
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
+			enFrame, _, _ := resolveQueryEN(ctx, marketClient, rivenWeapons, frame, true)
 			inv, err := localinventory.Load()
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
 			}
-			analysis, err := analyzer.Analyze(ctx, inv, frame)
+			analysis, err := analyzer.Analyze(ctx, inv, enFrame)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to analyze build", err), nil
 			}
@@ -403,8 +491,8 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("search_market_item",
-			mcp.WithDescription("Look up an item on Warframe Market and return its current sell/buy orders"),
-			mcp.WithString("query", mcp.Required(), mcp.Description("Item name to search for, e.g. 'Nikana Prime Blueprint'")),
+			mcp.WithDescription("Look up an item on Warframe Market (supports Chinese or English queries) and return live in-game online sell/buy orders, bid/ask spread, top-5 median sell price, and rank-0 vs max-rank upgrade premium for mods/arcanes."),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Item name in Chinese or English, e.g. '赋能·充沛', '绝路 Prime 一套', 'Blind Rage', 'Nikana Prime Blueprint'")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			query, err := req.RequireString("query")
@@ -423,21 +511,47 @@ func main() {
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to fetch orders", err), nil
 			}
-			sells, buys := topOrders(orders, 5)
+			summary := market.SummarizeOrders(orders, top.MaxRank)
+			sells, buys := topOrders(orders, 5, true)
+			if len(sells) == 0 && len(buys) == 0 {
+				sells, buys = topOrders(orders, 5, false)
+			}
 			return jsonResult(map[string]any{
-				"item":         top,
-				"otherMatches": items[1:min(len(items), 6)],
-				"lowestSells":  sells,
-				"highestBuys":  buys,
+				"item":             top,
+				"priceSummary":     summary,
+				"otherMatches":     items[1:min(len(items), 6)],
+				"lowestSells":      sells,
+				"highestBuys":      buys,
 			})
 		},
 	)
 
 	s.AddTool(
-		mcp.NewTool("get_alecaframe_inventory",
-			mcp.WithDescription("Get the authenticated user's Warframe account progress and relic inventory via AlecaFrame"),
+		mcp.NewTool("compare_set_vs_parts",
+			mcp.WithDescription("Compare Warframe Market live in-game prices of a full Prime/weapon/Warframe Set vs buying or selling all its individual parts separately (calculates set-vs-parts arbitrage spread). Supports Chinese or English queries."),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Set or item name in Chinese or English, e.g. '绝路 Prime', 'Gauss Prime', 'Wisp Prime Set'")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			query, err := req.RequireString("query")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			comp, err := marketClient.CompareSetVsParts(ctx, query)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to compare set vs parts", err), nil
+			}
+			return jsonResult(comp)
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("get_alecaframe_inventory",
+			mcp.WithDescription("Get the authenticated user's Warframe account progress and relic inventory via AlecaFrame public token (requires alecaframe.userHash & publicToken in config.json)"),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if alecaClient == nil {
+				return mcp.NewToolResultError("AlecaFrame public token is not configured in config.json (set alecaframe.userHash and alecaframe.publicToken, or use get_owned_inventory for local AlecaFrame cache)"), nil
+			}
 			stats, statsErr := alecaClient.GetPlayerStats(ctx)
 			relics, relicsErr := alecaClient.GetRelicInventory(ctx)
 			if statsErr != nil && relicsErr != nil {
@@ -445,9 +559,6 @@ func main() {
 			}
 			result := map[string]any{}
 			if statsErr == nil {
-				// Data points and trades are chronological (oldest first) and can run
-				// into the hundreds; only the most recent ones matter for "what's my
-				// current progress" questions, so cap them to keep responses small.
 				const maxDataPoints = 10
 				const maxTrades = 20
 				gdp := stats.GeneralDataPoints
@@ -481,9 +592,9 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("get_farming_recommendation",
-			mcp.WithDescription("Cross-reference AlecaFrame inventory, worldstate, and market data to suggest what to farm or sell right now"),
-			mcp.WithString("marketItem", mcp.Description("Optional item name to include a live market price check for")),
-			mcp.WithBoolean("valueRelics", mcp.Description("If true, also compute the radiant platinum value of your best relic per active fissure tier (slower — hits the market API)")),
+			mcp.WithDescription("Cross-reference AlecaFrame inventory (optional), live worldstate fissures/cycles, and Warframe Market data to suggest what to farm or sell right now"),
+			mcp.WithString("marketItem", mcp.Description("Optional item name (Chinese or English) to include a live market price check for")),
+			mcp.WithBoolean("valueRelics", mcp.Description("If true and AlecaFrame token is configured, compute radiant platinum value of your best relic per active fissure tier")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			marketItem := req.GetString("marketItem", "")
@@ -515,7 +626,7 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("get_riven_mods",
-			mcp.WithDescription("List owned Riven mods with decoded real stat percentages (not the raw obfuscated values DE stores). Uses the community-verified decode formula and weapon disposition data. If a riven's weapon isn't in the disposition dataset (e.g. modular weapons), stats are reported unavailable rather than guessed."),
+			mcp.WithDescription("List owned Riven mods with decoded real stat percentages (not the raw obfuscated values DE stores). Reads AlecaFrame's local cache."),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			inv, err := localinventory.Load()
@@ -562,28 +673,43 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("get_riven_auctions",
-			mcp.WithDescription("Get live Warframe Market riven auction listings for a weapon, sorted by lowest asking price. Use alongside get_riven_mods to compare an owned riven's decoded stats against current market listings for the same weapon."),
-			mcp.WithString("weapon", mcp.Required(), mcp.Description("Weapon name, e.g. 'Kraken' or 'Rubico Prime'")),
+			mcp.WithDescription("Get live Warframe Market riven auction listings for a weapon, sorted by lowest asking price. Supports Chinese or English weapon names. Use alongside get_riven_mods and wfsim builder_rivens_read to evaluate rivens."),
+			mcp.WithString("weapon", mcp.Required(), mcp.Description("Weapon name in Chinese or English, e.g. '绝路', '托里德', 'Torid', 'Rubico'")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			weapon, err := req.RequireString("weapon")
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			gameRef, ok := nameClient.FindByName(ctx, weapon)
-			if !ok {
-				return mcp.NewToolResultError(fmt.Sprintf("no weapon found matching %q", weapon)), nil
-			}
-			slug, ok := rivenWeapons.Slug(ctx, gameRef)
-			if !ok {
-				return mcp.NewToolResultError(fmt.Sprintf("%q isn't in the riven-compatible weapons list (it may not take rivens, or may be a modular weapon)", nameClient.Lookup(ctx, gameRef))), nil
+			var slug, weaponEN, weaponZH string
+			var disp float64
+			if rec, ok := rivenWeapons.FindByName(ctx, weapon); ok {
+				slug = rec.Slug
+				weaponEN = rec.Name("en")
+				weaponZH = rec.Name("zh-hans")
+				disp = rec.Disposition
+			} else {
+				enWeapon, _, _ := resolveQueryEN(ctx, marketClient, rivenWeapons, weapon, true)
+				gameRef, ok := nameClient.FindByName(ctx, enWeapon)
+				if !ok {
+					return mcp.NewToolResultError(fmt.Sprintf("no weapon found matching %q", weapon)), nil
+				}
+				s2, ok := rivenWeapons.Slug(ctx, gameRef)
+				if !ok {
+					return mcp.NewToolResultError(fmt.Sprintf("%q isn't in the riven-compatible weapons list", nameClient.Lookup(ctx, gameRef))), nil
+				}
+				slug = s2
+				weaponEN = nameClient.Lookup(ctx, gameRef)
 			}
 			auctions, total, err := rivenClient.SearchAuctions(ctx, slug, 10)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to fetch riven auctions", err), nil
 			}
 			return jsonResult(map[string]any{
-				"weapon":           nameClient.Lookup(ctx, gameRef),
+				"weapon":           weaponEN,
+				"weaponZh":         weaponZH,
+				"slug":             slug,
+				"disposition":      disp,
 				"totalListings":    total,
 				"cheapestListings": auctions,
 			})
@@ -592,19 +718,20 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("can_craft",
-			mcp.WithDescription("Check whether an item can be built right now: compares its Blueprint + resource requirements against owned resources and blueprints in AlecaFrame's local cache. Does not resolve multi-stage crafting trees — sub-component blueprints you don't own are flagged as needing their own crafting, not resolved recursively."),
-			mcp.WithString("item", mcp.Required(), mcp.Description("Item name to check, e.g. 'Rhino' or 'Braton Prime'")),
+			mcp.WithDescription("Check whether an item can be built right now: compares its Blueprint + resource requirements against owned resources and blueprints in AlecaFrame's local cache. Supports Chinese or English item names."),
+			mcp.WithString("item", mcp.Required(), mcp.Description("Item name in Chinese or English, e.g. '绝路 Prime', 'Rhino', 'Braton Prime'")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			item, err := req.RequireString("item")
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
+			enItem, _, _ := resolveQueryEN(ctx, marketClient, rivenWeapons, item, true)
 			inv, err := localinventory.Load()
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to load local inventory", err), nil
 			}
-			report, err := craftChecker.Check(ctx, inv, item)
+			report, err := craftChecker.Check(ctx, inv, enItem)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("failed to check craftability", err), nil
 			}

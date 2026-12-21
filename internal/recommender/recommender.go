@@ -1,5 +1,5 @@
-// Package recommender cross-references AlecaFrame inventory, live worldstate,
-// and Warframe Market data into farming/trading suggestions.
+// Package recommender cross-references AlecaFrame inventory (optional), live
+// worldstate, and Warframe Market data into farming/trading suggestions.
 package recommender
 
 import (
@@ -45,7 +45,8 @@ type TierValue struct {
 }
 
 type Recommendation struct {
-	RelicCountsByTier map[string]int `json:"relicCountsByTier"`
+	AlecaFrameNote    string         `json:"alecaframeNote,omitempty"`
+	RelicCountsByTier map[string]int `json:"relicCountsByTier,omitempty"`
 	SuggestedFissures []Fissure      `json:"suggestedFissures"`
 	CycleNotes        []string       `json:"cycleNotes"`
 	MarketNote        string         `json:"marketNote,omitempty"`
@@ -54,26 +55,29 @@ type Recommendation struct {
 
 var cycleFields = []string{"cetusCycle", "vallisCycle", "cambionCycle", "earthCycle", "zarimanCycle", "duviriCycle"}
 
-// Generate ranks the player's owned relic tiers, matches them against
-// currently active fissures, and notes open-world cycle state. If
-// marketItemQuery is non-empty, it's also resolved to a live order summary.
-// If valueRelics is true, it also computes the radiant expected-platinum value
-// of the player's highest-count relic in each matched tier (slower — this hits
-// the rate-limited market API for each reward item).
+// Generate ranks active fissures (filtered by owned relic tiers when AlecaFrame
+// is configured, or all active fissures when AlecaFrame is not configured),
+// summarizes open-world cycles, and optionally checks market pricing & relic value.
 func (r *Recommender) Generate(ctx context.Context, marketItemQuery string, valueRelics bool) (*Recommendation, error) {
 	rec := &Recommendation{RelicCountsByTier: map[string]int{}}
 
-	relics, err := r.aleca.GetRelicInventory(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("recommender: fetching relic inventory: %w", err)
-	}
-	// Track the single highest-count relic per tier, for optional valuation.
 	bestRelicByTier := map[string]alecaframe.Relic{}
-	for _, rl := range relics {
-		rec.RelicCountsByTier[rl.Type] += int(rl.Count)
-		if cur, ok := bestRelicByTier[rl.Type]; !ok || rl.Count > cur.Count {
-			bestRelicByTier[rl.Type] = rl
+	hasAlecaRelics := false
+	if r.aleca != nil {
+		relics, err := r.aleca.GetRelicInventory(ctx)
+		if err == nil && len(relics) > 0 {
+			hasAlecaRelics = true
+			for _, rl := range relics {
+				rec.RelicCountsByTier[rl.Type] += int(rl.Count)
+				if cur, ok := bestRelicByTier[rl.Type]; !ok || rl.Count > cur.Count {
+					bestRelicByTier[rl.Type] = rl
+				}
+			}
+		} else if err != nil {
+			rec.AlecaFrameNote = "AlecaFrame public token not configured or unavailable (" + err.Error() + "); showing general worldstate fissures instead."
 		}
+	} else {
+		rec.AlecaFrameNote = "AlecaFrame public token not configured; showing general worldstate fissures. Configure alecaframe.userHash/publicToken in config.json to personalize by owned relics."
 	}
 
 	ws, err := r.world.GetWorldstate(ctx)
@@ -88,18 +92,22 @@ func (r *Recommender) Generate(ctx context.Context, marketItemQuery string, valu
 		}
 	}
 
-	ownedTiers := make(map[string]bool, len(rec.RelicCountsByTier))
-	for tier, count := range rec.RelicCountsByTier {
-		if count > 0 {
-			ownedTiers[tier] = true
+	if hasAlecaRelics {
+		ownedTiers := make(map[string]bool, len(rec.RelicCountsByTier))
+		for tier, count := range rec.RelicCountsByTier {
+			if count > 0 {
+				ownedTiers[tier] = true
+			}
 		}
+		for _, f := range fissures {
+			if ownedTiers[f.Tier] {
+				rec.SuggestedFissures = append(rec.SuggestedFissures, f)
+			}
+		}
+	} else {
+		rec.SuggestedFissures = append(rec.SuggestedFissures, fissures...)
 	}
 
-	for _, f := range fissures {
-		if ownedTiers[f.Tier] {
-			rec.SuggestedFissures = append(rec.SuggestedFissures, f)
-		}
-	}
 	sort.Slice(rec.SuggestedFissures, func(i, j int) bool {
 		a, b := rec.SuggestedFissures[i], rec.SuggestedFissures[j]
 		if a.IsHard != b.IsHard {
@@ -107,6 +115,9 @@ func (r *Recommender) Generate(ctx context.Context, marketItemQuery string, valu
 		}
 		return a.IsStorm && !b.IsStorm
 	})
+	if len(rec.SuggestedFissures) > 25 {
+		rec.SuggestedFissures = rec.SuggestedFissures[:25]
+	}
 
 	for _, cycleField := range cycleFields {
 		raw, ok := ws[cycleField]
@@ -142,14 +153,13 @@ func (r *Recommender) Generate(ctx context.Context, marketItemQuery string, valu
 		if err == nil && len(items) > 0 {
 			top := items[0]
 			if orders, err := r.mkt.GetOrders(ctx, top.Slug); err == nil {
-				rec.MarketNote = summarizeOrders(top.Name("en"), orders)
+				ps := market.SummarizeOrders(orders, top.MaxRank)
+				rec.MarketNote = formatSummary(top.Name("zh-hans"), top.Name("en"), ps)
 			}
 		}
 	}
 
-	if valueRelics && r.val != nil {
-		// Only value tiers that have an active matching fissure — no point
-		// pricing relics the player can't crack right now.
+	if valueRelics && hasAlecaRelics && r.val != nil {
 		matchedTiers := map[string]bool{}
 		for _, f := range rec.SuggestedFissures {
 			matchedTiers[f.Tier] = true
@@ -179,34 +189,21 @@ func (r *Recommender) Generate(ctx context.Context, marketItemQuery string, valu
 	return rec, nil
 }
 
-func summarizeOrders(itemName string, orders []market.Order) string {
-	var sells, buys []market.Order
-	for _, o := range orders {
-		if !o.Visible {
-			continue
-		}
-		switch strings.ToLower(o.Type) {
-		case "sell":
-			sells = append(sells, o)
-		case "buy":
-			buys = append(buys, o)
-		}
+func formatSummary(zhName, enName string, ps market.PriceSummary) string {
+	label := enName
+	if zhName != "" && zhName != enName {
+		label = fmt.Sprintf("%s (%s)", zhName, enName)
 	}
-	sort.Slice(sells, func(i, j int) bool { return sells[i].Platinum < sells[j].Platinum })
-	sort.Slice(buys, func(i, j int) bool { return buys[i].Platinum > buys[j].Platinum })
-
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s: ", itemName)
-	if len(sells) > 0 {
-		fmt.Fprintf(&sb, "lowest sell %dp", sells[0].Platinum)
-	} else {
-		sb.WriteString("no visible sell orders")
+	sellStr := "no ingame sellers"
+	if ps.IngameLowestSell != nil {
+		sellStr = fmt.Sprintf("lowest ingame sell %dp", *ps.IngameLowestSell)
 	}
-	sb.WriteString("; ")
-	if len(buys) > 0 {
-		fmt.Fprintf(&sb, "highest buy %dp", buys[0].Platinum)
-	} else {
-		sb.WriteString("no visible buy orders")
+	buyStr := "no ingame buyers"
+	if ps.IngameHighestBuy != nil {
+		buyStr = fmt.Sprintf("highest ingame buy %dp", *ps.IngameHighestBuy)
 	}
-	return sb.String()
+	if ps.SpreadPlatinum != nil {
+		return fmt.Sprintf("%s: %s; %s (spread %dp)", label, sellStr, buyStr, *ps.SpreadPlatinum)
+	}
+	return fmt.Sprintf("%s: %s; %s", label, sellStr, buyStr)
 }
