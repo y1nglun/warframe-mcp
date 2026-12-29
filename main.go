@@ -13,6 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"warframe-mcp/internal/alecaframe"
+	"warframe-mcp/internal/arsenyx"
 	"warframe-mcp/internal/buildanalysis"
 	"warframe-mcp/internal/config"
 	"warframe-mcp/internal/craft"
@@ -202,10 +203,11 @@ func main() {
 	rivenClient := riven.NewClient(24 * 60 * 60)
 	rivenWeapons := riven.NewWeaponsClient(24 * 60 * 60)
 	craftChecker := craft.New(nameClient)
+	arsenyxClient := arsenyx.NewClient(10 * 60)
 
 	s := server.NewMCPServer(
 		"warframe-mcp",
-		"1.1.0",
+		"1.2.0",
 		server.WithToolCapabilities(false),
 	)
 
@@ -546,18 +548,129 @@ func main() {
 
 	s.AddTool(
 		mcp.NewTool("get_alecaframe_inventory",
-			mcp.WithDescription("Get the authenticated user's Warframe account progress and relic inventory via AlecaFrame public token (requires alecaframe.userHash & publicToken in config.json)"),
+			mcp.WithDescription("Get the user's Warframe account summary (MR, Platinum, Credits, Endo) and full Void Relic inventory (tier, code, refinement, count, vaulted status, rewards). Uses AlecaFrame public token if configured in config.json, and automatically falls back to decrypting AlecaFrame's local cache file when no token is configured."),
+			mcp.WithString("tier", mcp.Description("Optional relic tier filter: Lith, Meso, Neo, Axi, or Requiem")),
+			mcp.WithString("search", mcp.Description("Optional filter matching relic name (e.g. 'Neo A4') or reward item name (e.g. 'Mesa', 'Wisp')")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			tierFilter := strings.TrimSpace(req.GetString("tier", ""))
+			searchFilter := strings.ToLower(strings.TrimSpace(req.GetString("search", "")))
+
 			if alecaClient == nil {
-				return mcp.NewToolResultError("AlecaFrame public token is not configured in config.json (set alecaframe.userHash and alecaframe.publicToken, or use get_owned_inventory for local AlecaFrame cache)"), nil
+				inv, err := localinventory.Load()
+				if err != nil {
+					return mcp.NewToolResultErrorFromErr("failed to load local AlecaFrame cache (is AlecaFrame installed and run at least once?)", err), nil
+				}
+				relicDB, dbErr := nameClient.LoadRelics(ctx)
+
+				type localRelicEntry struct {
+					Type       string                  `json:"type"`
+					Name       string                  `json:"name"`
+					Refinement string                  `json:"refinement"`
+					FullName   string                  `json:"fullName"`
+					Count      int                     `json:"count"`
+					Vaulted    bool                    `json:"vaulted"`
+					Rewards    []itemnames.RelicReward `json:"rewards,omitempty"`
+				}
+
+				rawRelics := inv.Relics()
+				countsByTier := map[string]int{}
+				totalRelics := 0
+				vaultedRelics := 0
+				entries := make([]localRelicEntry, 0, len(rawRelics))
+
+				for _, m := range rawRelics {
+					entry := localRelicEntry{
+						Type:       "Unknown",
+						Name:       m.ItemType,
+						Refinement: "Intact",
+						FullName:   m.ItemType,
+						Count:      m.ItemCount,
+					}
+					if dbErr == nil {
+						if info, ok := relicDB[m.ItemType]; ok {
+							entry.Type = info.Tier
+							entry.Name = info.Code
+							entry.Refinement = info.Refinement
+							entry.FullName = info.FullName
+							entry.Vaulted = info.Vaulted
+							entry.Rewards = info.Rewards
+						}
+					}
+
+					countsByTier[entry.Type] += entry.Count
+					totalRelics += entry.Count
+					if entry.Vaulted {
+						vaultedRelics += entry.Count
+					}
+
+					if tierFilter != "" && !strings.EqualFold(entry.Type, tierFilter) {
+						continue
+					}
+					if searchFilter != "" {
+						matched := strings.Contains(strings.ToLower(entry.FullName), searchFilter)
+						if !matched {
+							for _, rw := range entry.Rewards {
+								if strings.Contains(strings.ToLower(rw.ItemName), searchFilter) {
+									matched = true
+									break
+								}
+							}
+						}
+						if !matched {
+							continue
+						}
+					}
+					entries = append(entries, entry)
+				}
+
+				tierRank := map[string]int{"Lith": 1, "Meso": 2, "Neo": 3, "Axi": 4, "Requiem": 5}
+				sort.Slice(entries, func(i, j int) bool {
+					ri, rj := tierRank[entries[i].Type], tierRank[entries[j].Type]
+					if ri == 0 {
+						ri = 99
+					}
+					if rj == 0 {
+						rj = 99
+					}
+					if ri != rj {
+						return ri < rj
+					}
+					if entries[i].Count != entries[j].Count {
+						return entries[i].Count > entries[j].Count
+					}
+					return entries[i].FullName < entries[j].FullName
+				})
+
+				res := map[string]any{
+					"source": "local_alecaframe_cache",
+					"account": map[string]any{
+						"masteryRank": inv.PlayerLevel,
+						"credits":     inv.RegularCredits,
+						"platinum":    inv.PremiumCredits,
+						"endo":        inv.FusionPoints,
+					},
+					"summary": map[string]any{
+						"totalStacks":   len(rawRelics),
+						"matchedStacks": len(entries),
+						"totalRelics":   totalRelics,
+						"vaultedRelics": vaultedRelics,
+						"countsByTier":  countsByTier,
+					},
+					"relics": entries,
+				}
+				if dbErr != nil {
+					res["relicMetadataWarning"] = dbErr.Error()
+				}
+				return jsonResult(res)
 			}
+
 			stats, statsErr := alecaClient.GetPlayerStats(ctx)
 			relics, relicsErr := alecaClient.GetRelicInventory(ctx)
 			if statsErr != nil && relicsErr != nil {
 				return mcp.NewToolResultErrorFromErr("failed to fetch AlecaFrame data", statsErr), nil
 			}
-			result := map[string]any{}
+			result := map[string]any{"source": "alecaframe_public_api"}
 			if statsErr == nil {
 				const maxDataPoints = 10
 				const maxTrades = 20
@@ -713,6 +826,90 @@ func main() {
 				"totalListings":    total,
 				"cheapestListings": auctions,
 			})
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("search_community_builds",
+			mcp.WithDescription("Search real, up-to-date community Warframe and weapon builds on Arsenyx (https://arsenyx.com, open-source Overframe alternative). Returns ranked builds with slug, URL, author, likes, views, forma count, and update time. Supports Chinese or English item names. Follow up with get_community_build to read full mods/arcanes/helminth/shards and check against local AlecaFrame inventory."),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Warframe or weapon name in Chinese or English, e.g. 'Xaku Prime', 'Wisp Prime', 'Dante', '托里德', 'Torid'")),
+			mcp.WithString("sort", mcp.Description("Sort order: 'popular' (default, likes/bookmarks/views), 'trending', or 'updated'")),
+			mcp.WithNumber("limit", mcp.Description("Max number of builds to return (default 8, max 20)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			query, err := req.RequireString("query")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			sortBy := req.GetString("sort", "popular")
+			limit := req.GetInt("limit", 8)
+
+			enQuery, zhName, _ := resolveQueryEN(ctx, marketClient, rivenWeapons, query, true)
+			uniqueName, _ := nameClient.FindByName(ctx, enQuery)
+
+			builds, total, err := arsenyxClient.SearchBuilds(ctx, enQuery, uniqueName, sortBy, limit)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to search Arsenyx community builds", err), nil
+			}
+			return jsonResult(map[string]any{
+				"source":        "arsenyx.com",
+				"query":         query,
+				"resolvedQuery": enQuery,
+				"nameZh":        zhName,
+				"matchedItem":   uniqueName,
+				"sort":          sortBy,
+				"totalMatches":  total,
+				"returned":      len(builds),
+				"builds":        builds,
+			})
+		},
+	)
+
+	s.AddTool(
+		mcp.NewTool("get_community_build",
+			mcp.WithDescription("Fetch a full community build from Arsenyx (slots/mods, arcanes, Helminth subsume, Archon Shards, author guide) by slug OR by Warframe/weapon name (auto-picks top build). By default cross-references every Mod and Arcane against the user's local AlecaFrame inventory cache (reporting owned maxed, owned underleveled, and missing items) and fetches live Warframe Market PC in-game platinum prices for missing tradeable pieces."),
+			mcp.WithString("slug", mcp.Description("Arsenyx build slug or URL (e.g. 'XBiUt7Aksq'). Provide either slug or query.")),
+			mcp.WithString("query", mcp.Description("Warframe or weapon name in Chinese or English if slug is omitted (auto-selects top matching build).")),
+			mcp.WithString("sort", mcp.Description("When using query instead of slug: 'popular' (default), 'trending', or 'updated'")),
+			mcp.WithBoolean("checkInventory", mcp.Description("Cross-reference mods & arcanes against local AlecaFrame inventory cache (default true)")),
+			mcp.WithBoolean("priceMissing", mcp.Description("Look up live Warframe Market PC in-game prices for missing tradeable mods/arcanes (default true)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			slug := strings.TrimSpace(req.GetString("slug", ""))
+			query := strings.TrimSpace(req.GetString("query", ""))
+			sortBy := req.GetString("sort", "popular")
+			checkInv := req.GetBool("checkInventory", true)
+			priceMissing := req.GetBool("priceMissing", true)
+
+			if slug == "" && query == "" {
+				return mcp.NewToolResultError("provide either 'slug' or 'query'"), nil
+			}
+			if slug == "" {
+				enQuery, _, _ := resolveQueryEN(ctx, marketClient, rivenWeapons, query, true)
+				uniqueName, _ := nameClient.FindByName(ctx, enQuery)
+				list, _, err := arsenyxClient.SearchBuilds(ctx, enQuery, uniqueName, sortBy, 1)
+				if err != nil {
+					return mcp.NewToolResultErrorFromErr("failed to search Arsenyx builds", err), nil
+				}
+				if len(list) == 0 {
+					return mcp.NewToolResultText(fmt.Sprintf("No Arsenyx community builds found for %q (resolved: %q)", query, enQuery)), nil
+				}
+				slug = list[0].Slug
+			}
+
+			detail, err := arsenyxClient.GetBuild(ctx, slug)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("failed to fetch Arsenyx build", err), nil
+			}
+
+			resp := map[string]any{
+				"source": "arsenyx.com",
+				"build":  detail,
+			}
+			if checkInv {
+				resp["inventoryAudit"] = arsenyx.AuditBuild(ctx, detail, nameClient, modClient, marketClient, priceMissing)
+			}
+			return jsonResult(resp)
 		},
 	)
 

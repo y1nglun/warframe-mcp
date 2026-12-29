@@ -4,6 +4,7 @@ config.json
 # Built binaries
 *.exe
 *.exe~
+*.exe.old
 warframe-mcp
 
 # Editor/OS cruft
