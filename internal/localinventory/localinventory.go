@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -90,6 +91,8 @@ type XPEntry struct {
 type Inventory struct {
 	PlayerLevel     int       `json:"PlayerLevel"`
 	RegularCredits  int64     `json:"RegularCredits"`
+	PremiumCredits  int64     `json:"PremiumCredits"`
+	FusionPoints    int64     `json:"FusionPoints"`
 	Suits           []Item    `json:"Suits"`
 	LongGuns        []Item    `json:"LongGuns"`
 	Pistols         []Item    `json:"Pistols"`
@@ -172,6 +175,17 @@ func (inv *Inventory) ModInstanceByID() map[string]ModInstance {
 		m[u.ItemID.Oid] = u
 	}
 	return m
+}
+
+// Relics returns owned Void Relics (Projections) from MiscItems with positive counts.
+func (inv *Inventory) Relics() []RawMod {
+	var out []RawMod
+	for _, m := range inv.MiscItems {
+		if m.ItemCount > 0 && strings.HasPrefix(m.ItemType, "/Lotus/Types/Game/Projections/") {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // EquipmentBins returns every equipment list keyed by bin name, for lookups

@@ -107,6 +107,10 @@ type Client struct {
 	dispositions map[string]float64
 	components   map[string][]Component
 	fetchedAt    time.Time
+
+	relicMu        sync.Mutex
+	relics         map[string]RelicInfo
+	relicsFetched  time.Time
 }
 
 // NewClient creates an item-name lookup client. ttlSeconds controls how
